@@ -1,7 +1,7 @@
 import cv2
 import os
 from datetime import datetime
-from flask import Flask, Response, request, jsonify
+from flask import Flask, Response, request, jsonify, render_template, send_from_directory
 from ultralytics import YOLO
 from supabase import create_client
 
@@ -37,12 +37,49 @@ def log_detections(results):
                     "x2": x2,
                     "y2": y2
                 }
-                supabase.table("detections").insert(data).execute()
+                try:
+                    supabase.table("detections").insert(data).execute()
+                except Exception as e:
+                    print(f"Supabase logging failed: {e}")
+
+
+def get_detections_list(results):
+    """Helper to extract a list of detection dicts for the frontend"""
+    detections = []
+    for result in results:
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            label = model.names[cls_id]
+            confidence = float(box.conf[0])
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            if confidence > 0.5:
+                detections.append({
+                    "ship_type": label,
+                    "confidence": confidence,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2
+                })
+    return detections
 
 
 @app.route("/")
 def home():
+    """Serve the gorgeous Web UI"""
+    return render_template("index.html")
+
+
+@app.route("/status")
+def status():
+    """API health status"""
     return jsonify({"status": "running", "message": "YOLO detection service active"})
+
+
+@app.route("/output/<path:filename>")
+def output_file(filename):
+    """Serve processed media files directly"""
+    return send_from_directory(".", filename)
 
 
 @app.route("/upload", methods=["POST"])
@@ -55,6 +92,8 @@ def upload():
     filepath = f"uploads/{file.filename}"
     os.makedirs("uploads", exist_ok=True)
     file.save(filepath)
+
+    detections = []
 
     # If video, process frame by frame
     if filepath.lower().endswith((".mp4", ".avi", ".mov")):
@@ -71,18 +110,29 @@ def upload():
             annotated_frame = results[0].plot()
             out.write(annotated_frame)
             log_detections(results)
+            detections.extend(get_detections_list(results))
 
         cap.release()
         out.release()
-        return jsonify({"status": "done", "processed_video": outpath})
+        return jsonify({
+            "status": "done", 
+            "processed_video": outpath,
+            "detections": detections[:50] # cap output size
+        })
 
     else:  # If image
         img = cv2.imread(filepath)
         results = model.predict(img)
         annotated_img = results[0].plot()
-        cv2.imwrite("processed_" + file.filename, annotated_img)
+        outpath = "processed_" + file.filename
+        cv2.imwrite(outpath, annotated_img)
         log_detections(results)
-        return jsonify({"status": "done", "processed_image": "processed_" + file.filename})
+        detections = get_detections_list(results)
+        return jsonify({
+            "status": "done", 
+            "processed_image": outpath,
+            "detections": detections
+        })
 
 
 @app.route("/video_feed")
